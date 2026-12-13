@@ -17,7 +17,7 @@
 #   --name NAME             base name of <name>.asc, deb/<name>.list, rpm/<name>.repo
 # Optional:
 #   --title TEXT            landing page title, .repo name and APT Description; one line (default "NAME package repositories")
-#   --description TEXT      one line for the landing page
+#   --description TEXT      one line for the landing page and its meta description
 #   --homepage URL          project link on the landing page
 #   --suite SUITE           APT suite and codename (default stable)
 #   --component COMPONENT   APT component (default main)
@@ -483,14 +483,18 @@ if [ -n "$tag" ]; then
 fi
 
 # --- The landing page ------------------------------------------------------------------------
-# Every caller-provided string is HTML-escaped. The install commands name the packages of VERSION.
+# Every caller-provided string is HTML-escaped (JSON-escaped in the JSON-LD). The install commands
+# name the packages of VERSION.
 esc() { printf '%s' "$1" | html_escape; }
+jstr() { printf '"%s"' "$(printf '%s' "$1" | json_escape)"; }
+# page_head TITLE [HEAD]: TITLE is HTML already; HEAD, more <head> lines, too.
 page_head() {
     printf '<!doctype html>\n<html lang="en">\n  <head>\n'
     printf '    <meta charset="utf-8">\n'
     printf '    <meta name="viewport" content="width=device-width, initial-scale=1">\n'
     printf '    <meta name="color-scheme" content="light dark">\n'
     printf '    <title>%s</title>\n' "$1"
+    [ -z "${2:-}" ] || printf '%s\n' "$2"
     cat <<'CSS'
     <style>
       :root {
@@ -632,14 +636,69 @@ page_footer() {
     [ "$footer" = true ] || return 0
     printf '    <footer>Published with <a href="https://github.com/ziptie-soft/pkg-pages">pkg-pages</a>%s</footer>\n' "$h_footer_version"
 }
-names="$(while IFS='	' read -r k n v _a _s _p _t; do
-    pkg_matches_version "$k" "$v" "$version" && printf '%s\n' "$n"
-done < "$index" | LC_ALL=C sort -u | tr '\n' ' ')"
-names="${names% }"
+# kind_plan KIND ARCHS FILE: what one format's card installs, into FILE:
+#   current true|false        the names are of VERSION, or (none is) of earlier releases
+#   all NAMES                 every name, for the description
+#   common NAMES              the names every one of ARCHS has (all/noarch count for each): the command
+#   on ARCHS<TAB>NAMES        the other names, grouped by the architectures that have them
+# Only VERSION's packages count while there is one, so an older package of an architecture never
+# stands in for the release. The keyring package is never named: APT installs it in its own step.
+kind_plan() {
+    _kr="$(while IFS='	' read -r _vk _vn _vv _va _vr; do
+        if [ "$_vk" = "$1" ] && [ "$_vn" != "$name-keyring" ] && pkg_matches_version "$_vk" "$_vv" "$version"; then
+            printf '%s\t%s\n' "$_vn" "$_va"
+        fi
+    done < "$index")"
+    {
+        if [ -n "$_kr" ]; then
+            printf 'true\n%s\n' "$_kr"
+        else
+            printf 'false\n'
+            awk -F'\t' -v k="$1" -v r="$name-keyring" '$1 == k && $2 != r { print $2 "\t" $4 }' "$index"
+        fi
+    } | LC_ALL=C awk -F'\t' -v archs="$2" '
+        NR == 1 { cur = $0; next }
+        !($1 in seen) { seen[$1] = 1; nm[++n] = $1 }
+        $2 == "all" || $2 == "noarch" { every[$1] = 1; next }
+        { has[$1, $2] = 1 }
+        END {
+            for (i = 2; i <= n; i++) for (j = i; j > 1 && (nm[j - 1] "") > (nm[j] ""); j--) { t = nm[j]; nm[j] = nm[j - 1]; nm[j - 1] = t }
+            m = split(archs, ar, " "); all = ""; common = ""
+            for (i = 1; i <= n; i++) {
+                all = all (i > 1 ? " " : "") nm[i]
+                ok = 1
+                if (!(nm[i] in every)) for (j = 1; j <= m; j++) if (!((nm[i], ar[j]) in has)) ok = 0
+                if (ok) { in_common[nm[i]] = 1; common = common (common == "" ? "" : " ") nm[i] }
+            }
+            print "current " cur; print "all " all; print "common " common
+            g = 0
+            for (j = 1; j <= m; j++) {
+                x = ""
+                for (i = 1; i <= n; i++)
+                    if (!(nm[i] in in_common) && ((nm[i], ar[j]) in has)) x = x (x == "" ? "" : " ") nm[i]
+                if (x == "") continue
+                if (!(x in grp)) { order[++g] = x; grp[x] = ar[j] } else grp[x] = grp[x] " " ar[j]
+            }
+            for (k = 1; k <= g; k++) print "on " grp[order[k]] "\t" order[k]
+        }' > "$3"
+}
+plan_get() { sed -n "s/^$2 //p" "$1"; }
+deb_names='' deb_all='' deb_version='' rpm_names='' rpm_all='' rpm_version=''
+if [ "$has_deb" = true ]; then
+    kind_plan deb "$deb_list" "$work/plan.deb"
+    deb_names="$(plan_get "$work/plan.deb" common)" deb_all="$(plan_get "$work/plan.deb" all)"
+    [ "$(plan_get "$work/plan.deb" current)" = false ] || deb_version="$version"
+fi
+if [ "$has_rpm" = true ]; then
+    kind_plan rpm "$rpm_list" "$work/plan.rpm"
+    rpm_names="$(plan_get "$work/plan.rpm" common)" rpm_all="$(plan_get "$work/plan.rpm" all)"
+    [ "$(plan_get "$work/plan.rpm" current)" = false ] || rpm_version="$version"
+fi
 h_title="$(esc "$title")"
 h_name="$(esc "$name")"
 h_base="$(esc "$base_url")"
-h_names="$(esc "$names")"
+h_deb_names="$(esc "$deb_names")"
+h_rpm_names="$(esc "$rpm_names")"
 h_packslip_project="$(esc "$packslip_project")"
 h_packslip_pin="$(esc "$packslip_pin")"
 if [ -z "$footer_version" ] && [ -f "$lib/../version.txt" ]; then
@@ -649,8 +708,99 @@ if [ -z "$footer_version" ] && [ -f "$lib/../version.txt" ]; then
 fi
 h_footer_version=''
 [ -z "$footer_version" ] || h_footer_version="$(esc " $footer_version")"
+
+# Metadata for search and answer engines, built from the release alone (no dates). The canonical
+# URL and og:url only for an https base-url.
+and_list() { printf '%s\n' "$1" | awk '{ s = $1; for (i = 2; i <= NF; i++) s = s (i == NF ? " and " : ", ") $i; print s }'; }
+# with_version NAMES VERSION: "a and b 1.2", or "a and b" without a version.
+with_version() { printf '%s%s\n' "$(and_list "$1")" "${2:+ $2}"; }
+apt_on='on Debian and Ubuntu with APT' dnf_on='on Fedora and RHEL with DNF'
+if [ "$has_deb" = true ] && [ "$has_rpm" = true ]; then
+    if [ "$deb_all $deb_version" = "$rpm_all $rpm_version" ]; then
+        targets="$(with_version "$deb_all" "$deb_version") $apt_on and $dnf_on"
+    else
+        targets="$(with_version "$deb_all" "$deb_version") $apt_on, and $(with_version "$rpm_all" "$rpm_version") $dnf_on,"
+    fi
+elif [ "$has_deb" = true ]; then
+    targets="$(with_version "$deb_all" "$deb_version") $apt_on"
+else
+    targets="$(with_version "$rpm_all" "$rpm_version") $dnf_on"
+fi
+signed_word=''
+[ "$signed" = false ] || signed_word='signed '
+summary="Install $targets from ${signed_word}package repositories${nix_archives:+, or with a Nix flake}."
+meta_desc="$summary"
+[ -z "$description" ] || meta_desc="$(printf '%s' "$description" | tr '[:cntrl:]' ' ')"
+keywords="$(
+    {
+        printf '%s\n' "$name"
+        printf '%s\n' "$deb_all $rpm_all" | tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u
+        [ "$has_deb" = false ] || printf '%s\n' 'apt repository' deb Debian Ubuntu
+        [ "$has_rpm" = false ] || printf '%s\n' 'dnf repository' rpm dnf yum Fedora RHEL
+        [ -z "$nix_archives" ] || printf '%s\n' 'Nix flake'
+        [ "$signed" = false ] || printf '%s\n' signed
+        printf '%s\n' Linux
+    } | awk '!seen[$0]++ { s = s (n++ ? ", " : "") $0 } END { print s }'
+)"
+page_url=''
+case "$base_url" in https://*) page_url="$base_url/" ;; esac
+site_home=''
+case "$homepage" in https://*) site_home="$homepage" ;; esac
+h_meta_desc="$(esc "$meta_desc")"
+landing_head="    <meta name=\"description\" content=\"$h_meta_desc\">
+    <meta name=\"keywords\" content=\"$(esc "$keywords")\">"
+[ -z "$page_url" ] || landing_head="$landing_head
+    <link rel=\"canonical\" href=\"$(esc "$page_url")\">"
+landing_head="$landing_head
+    <meta property=\"og:type\" content=\"website\">
+    <meta property=\"og:title\" content=\"$h_title\">
+    <meta property=\"og:description\" content=\"$h_meta_desc\">"
+[ -z "$page_url" ] || landing_head="$landing_head
+    <meta property=\"og:url\" content=\"$(esc "$page_url")\">"
+# JSON-LD: the software, its version and where it is installed from. url is the project's own
+# page when there is one (installUrl is then this page, unless it is the same URL), else this page.
+ld="\"@context\": \"https://schema.org\",
+      \"@type\": \"SoftwareApplication\",
+      \"name\": $(jstr "$name"),
+      \"description\": $(jstr "$meta_desc"),
+      \"softwareVersion\": $(jstr "$version"),
+      \"operatingSystem\": \"Linux\""
+if [ -n "$site_home" ]; then
+    ld="$ld,
+      \"url\": $(jstr "$site_home")"
+    case "$page_url" in '' | "$site_home" | "$site_home/") ;; *) ld="$ld,
+      \"installUrl\": $(jstr "$page_url")" ;; esac
+elif [ -n "$page_url" ]; then
+    ld="$ld,
+      \"url\": $(jstr "$page_url")"
+fi
+landing_head="$landing_head
+    <meta name=\"twitter:card\" content=\"summary\">
+    <script type=\"application/ld+json\">
+    {
+      $ld
+    }
+    </script>"
+# The install cards name the project, the systems and the packages in plain text, for readers
+# that only see the text. card_notes LABEL PLAN VERSION ARCHS INSTALL: what the card's command
+# installs, then each group of names that only some architectures have, with its own command.
+card_notes() {
+    _cc="$(plan_get "$2" common)"
+    if [ -n "$_cc" ]; then
+        printf '      <p class="note">%s packages %s, for %s.</p>\n' "$1" \
+            "$(esc "$(and_list "$_cc")${3:+, version $3}")" "$(esc "$(and_list "$4")")"
+        _also=' also'
+    else
+        printf '      <p class="note">%s packages%s, for %s, by architecture:</p>\n' "$1" \
+            "$(esc "${3:+, version $3}")" "$(esc "$(and_list "$4")")"
+        _also=''
+    fi
+    plan_get "$2" on | while IFS='	' read -r _oa _on; do
+        printf '      <p class="note">On %s%s: <code>%s %s</code></p>\n' "$(esc "$(and_list "$_oa")")" "$_also" "$5" "$(esc "$_on")"
+    done
+}
 {
-    page_head "$h_title"
+    page_head "$h_title" "$landing_head"
     printf '    <header>\n      <div class="top"><h1>%s</h1><button type="button" id="theme" class="theme" aria-label="Change theme">◐ Auto</button></div>\n' "$h_title"
     [ -z "$description" ] || printf '      <p class="intro">%s</p>\n' "$(esc "$description")"
     printf '      <div class="badges"><span class="badge">v%s</span>' "$(esc "$version")"
@@ -671,12 +821,15 @@ h_footer_version=''
         printf '    <p>These repositories are unsigned.</p>\n'
     fi
     if [ "$has_rpm" = true ]; then
-        printf '    <section class="card">\n      <div class="card-head"><h2>DNF (Fedora, RHEL)</h2><button type="button" class="copy">Copy</button></div>\n'
-        printf '      <div class="cmd"><pre>sudo curl -fsSLo /etc/yum.repos.d/%s.repo %s/rpm/%s.repo\nsudo dnf install %s</pre></div>\n' "$h_name" "$h_base" "$h_name" "$h_names"
+        printf '    <section class="card">\n      <div class="card-head"><h2>Install %s on Fedora and RHEL (DNF)</h2><button type="button" class="copy">Copy</button></div>\n' "$h_name"
+        printf '      <div class="cmd"><pre>sudo curl -fsSLo /etc/yum.repos.d/%s.repo %s/rpm/%s.repo' "$h_name" "$h_base" "$h_name"
+        [ -z "$rpm_names" ] || printf '\nsudo dnf install %s' "$h_rpm_names"
+        printf '</pre></div>\n'
+        card_notes RPM "$work/plan.rpm" "$rpm_version" "$rpm_list" 'sudo dnf install'
         printf '    </section>\n'
     fi
     if [ "$has_deb" = true ]; then
-        printf '    <section class="card">\n      <div class="card-head"><h2>APT (Debian, Ubuntu)</h2><button type="button" class="copy">Copy</button></div>\n      <div class="cmd"><pre>'
+        printf '    <section class="card">\n      <div class="card-head"><h2>Install %s on Debian and Ubuntu (APT)</h2><button type="button" class="copy">Copy</button></div>\n      <div class="cmd"><pre>' "$h_name"
         if [ "$keyring_pkg" = true ]; then
             printf 'sudo curl -fsSLo /usr/share/keyrings/%s-keyring.asc %s/%s.asc\n' "$h_name" "$h_base" "$h_name"
         elif [ "$signed" = true ]; then
@@ -685,10 +838,13 @@ h_footer_version=''
         fi
         printf 'sudo curl -fsSLo /etc/apt/sources.list.d/%s.list %s/deb/%s.list\n' "$h_name" "$h_base" "$h_name"
         if [ "$keyring_pkg" = true ]; then
-            printf 'sudo apt update\nsudo apt install %s-keyring %s</pre></div>\n' "$h_name" "$h_names"
+            printf 'sudo apt update\nsudo apt install %s-keyring%s</pre></div>\n' "$h_name" "${h_deb_names:+ $h_deb_names}"
+        elif [ -n "$deb_names" ]; then
+            printf 'sudo apt update\nsudo apt install %s</pre></div>\n' "$h_deb_names"
         else
-            printf 'sudo apt update\nsudo apt install %s</pre></div>\n' "$h_names"
+            printf 'sudo apt update</pre></div>\n'
         fi
+        card_notes Debian "$work/plan.deb" "$deb_version" "$deb_list" 'sudo apt install'
         printf '    </section>\n'
     fi
     if [ -n "$packslip_project" ]; then
@@ -702,7 +858,7 @@ h_footer_version=''
     if [ -n "$nix_archives" ]; then
         nix_systems="$(printf '%s\n' "$nix_archives" | sed 's/=.*//' | tr '\n' ' ')"
         nix_systems="${nix_systems% }"
-        printf '    <section class="card">\n      <div class="card-head"><h2>Nix</h2><button type="button" class="copy">Copy</button></div>\n'
+        printf '    <section class="card">\n      <div class="card-head"><h2>Install %s with Nix</h2><button type="button" class="copy">Copy</button></div>\n' "$h_name"
         printf '      <div class="cmd"><pre>nix profile install %s/nix/flake.tar.gz\nnix run %s/nix/flake.tar.gz</pre></div>\n' "$h_base" "$h_base"
         printf '      <p class="note">Prebuilt binaries for %s, pinned by SHA-256. The flake itself is not signed.</p>\n' "$(esc "$nix_systems")"
         printf '    </section>\n'
@@ -736,8 +892,10 @@ if [ "$listings" = true ]; then
     find "$out" -mindepth 1 -type d | LC_ALL=C sort | while IFS= read -r dir; do
         [ ! -e "$dir/index.html" ] || continue
         rel="$(esc "${dir#"$out"/}")"
+        # Search engines rank the landing page, not the listings, but still follow their links.
         {
-            page_head "Index of /$rel/"
+            page_head "Index of /$rel/" "    <meta name=\"robots\" content=\"noindex, follow\">
+    <meta name=\"description\" content=\"Index of /$rel/ in $h_title.\">"
             printf '    <header><div class="top"><h1>Index of /%s/</h1><button type="button" id="theme" class="theme" aria-label="Change theme">◐ Auto</button></div></header>\n' "$rel"
             printf '    <ul class="listing">\n      <li><a href="../">../</a></li>\n'
             {

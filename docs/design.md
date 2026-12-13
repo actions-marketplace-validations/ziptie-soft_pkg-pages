@@ -36,7 +36,10 @@ signed APT and DNF repositories on GitHub Pages. It should:
 
 ```text
 <base-url>/
-  index.html               landing page: theme, install commands, fingerprint, latest version, footer
+  index.html               landing page: theme, install commands, fingerprint, latest version, footer;
+                           search metadata (description, keywords, Open Graph without og:image,
+                           so link previews show no picture; JSON-LD SoftwareApplication;
+                           canonical URL for an https base-url)
   <name>.asc               the public key (the committed pin, with revocations), when signed
   pkg-pages.tsv            every package file by SHA-256 and release tag, when a tag was given
   pkg-pages.tsv.asc        its detached signature, when signed
@@ -57,11 +60,14 @@ signed APT and DNF repositories on GitHub Pages. It should:
       repodata/repomd.xml, repomd.xml.asc, ...
   nix/                     optional hash-pinned flake for prebuilt release tarballs
     flake.tar.gz, flake.nix, flake.lock
-  every directory: index.html listing (Pages serves none)
+  every directory: index.html listing (Pages serves none), noindex, follow
 ```
 
 Unsigned sites use `[trusted=yes]` and `gpgcheck=0`/`repo_gpgcheck=0`, and they carry no `.asc`
 file.
+
+With `pages-path` ([D13](#decisions)) the tree is at `<root>/<pages-path>/`, and `<base-url>` ends
+in `/<pages-path>`. The project's main site owns everything else of the Pages site.
 
 | Signed | Checked by |
 |---|---|
@@ -100,6 +106,7 @@ Two layers in one repository, versioned together:
 | `build-site` | Debian trixie | no | apt-ftparchive, createrepo_c; lists the files to sign |
 | `seal-site` | Debian trixie | yes | gpg only; signs that list |
 | `check-site` | Debian trixie | no | checks the sealed site, uploads it |
+| `assemble-site` | runner (GNU tar, GNU find) | no | the main site at the root, the repositories under `pages-path`; uploads the result |
 | `build-repo` (root) | Debian trixie | yes, when signed | all of the above in one job, for callers with their own job layout |
 | `package-rust` | the build runner | no | optional: cargo-deb, cargo-generate-rpm |
 | deploy | runner | no | `actions/deploy-pages` only, in its own job |
@@ -121,12 +128,13 @@ publish.yml:
 | verify | – | none | no | no | `install-test` (the keyring `.deb` too), then the caller's `smoke` |
 | build | – | none | no | no | `build-site` over everything; uploads the unsigned site and, on their own, the text files to sign |
 | seal | `signing-environment` | none | **yes** | no | `seal-site`: signs `Release`, `repomd.xml` and `pkg-pages.tsv`; always runs |
-| check | – | none | no | no | puts the signatures on the site; `check-site` against the pin; uploads the site |
-| deploy | `pages-environment` | `contents: read`, `pages: write`, `id-token: write` | no | **yes** | `skip-if-newer`, `extra-artifact-ids`, `deploy-pages` |
+| check | – | none | no | no | puts the signatures on the site; `check-site` against the pin; uploads the site; with `pages-path`, `assemble-site` with the main site |
+| deploy | `pages-environment` | `contents: read`, `pages: write`, `id-token: write` | no | **yes** | `skip-if-newer`, `extra-artifact-ids` or the assembled site, `deploy-pages` |
 
 Artifacts: `<prefix>-public-key`, `-deb`, `-rpm-unsigned`, `-keyring`, `-nix` (prepare), `-history`
 (history), `-rpm`, `-history-resigned` (sign), `-site-unsealed`, `-to-sign` (build),
-`-signatures` (seal) and `-site` (check). Every download is by artifact ID.
+`-signatures` (seal) and `-site` (check); with `pages-path`, check uploads `-site-<attempt>` and
+`-site-assembled-<attempt>` instead. Every download is by artifact ID.
 
 The key is in `sign` and `seal` only. `build` parses every package, history included, and holds no
 secret. `sign` runs `rpmsign` with the key on this release's own `.rpm` files, which are the
@@ -158,7 +166,8 @@ Assets: the signing subkey, the caller's users' trust in the pin, the Pages depl
   ([releasing.md](releasing.md#the-self-pin)). So the commit a caller pins determines everything
   that runs.
 - **Untrusted inputs.** Inputs reach `run:` only through `env:`. Names, paths and URLs are
-  validated. The landing page HTML-escapes every caller string.
+  validated. The landing page HTML-escapes every caller string, and its JSON-LD JSON-escapes
+  them with `<`, `>`, `&` and `'` as `\u` escapes, so none can end the `<script>`.
 - **History is proven, not trusted.** By default earlier releases come from the live site, by the
   SHA-256 values of its signed `pkg-pages.tsv` ([D11](#decisions)), and a release's assets are
   never republished unchecked. `.rpm` files that the manifest proves are signed again by the
@@ -299,13 +308,24 @@ bandwidth. Pages must deploy from GitHub Actions (`build_type: workflow`).
   release's own `.rpm` files, on history the manifest proves and on three kinds of text file.
   The packages are verified before the build: `build-site` refuses an `.rpm` that doesn't verify
   against the pin. Accepted risk: `rpmsign` still parses this release's `.rpm` headers in `sign`.
+- **D13. A main site beside the repositories (`pages-path`).** Pages serves one site per
+  repository, and every deploy replaces it. So the release run deploys both parts: the project's
+  main site, built by the caller's own job and passed by artifact ID, at the root, and the
+  repositories under `<pages-path>/`. The repositories own `<pages-path>/`, the main site
+  everything else. `assemble-site` joins them in `check`, which holds no key and no token, and it
+  checks the extracted tree rather than the archive's names. The cost: the main site goes live
+  only with a release, and any other Pages deploy deletes the repositories. A docs-only deploy
+  that keeps them would have to fetch the live site back, and nothing fetched over public Pages
+  proves it is the latest deployed one.
 
 ## Open questions
 
-1. Repositories that already serve docs on Pages: `extra-site` (merge) is enough for now. A
-   sub-path mode (`<base-url>/packages/`) may come later.
+None.
 
 Settled since: the pool path follows Debian (`pool/main/libf/libfoo` for `lib*` packages); the
-landing page's install commands name every package of the release, not only `name`; and aarch64
-install tests are opt-in (`"arch": "aarch64"` in `install-tests` runs on `ubuntu-24.04-arm`,
-free for public repositories), because private callers pay for those runners.
+landing page's install commands name every package of the release in their own format (`apt`
+the `.deb` names, `dnf` the `.rpm` names), not only `name`; aarch64 install tests are opt-in
+(`"arch": "aarch64"` in `install-tests` runs on `ubuntu-24.04-arm`, free for public
+repositories), because private callers pay for those runners; and repositories that already
+serve docs on Pages use `pages-path` with their main site ([D13](#decisions)), or
+`extra-artifact-ids` for a few files at the root.

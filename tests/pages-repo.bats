@@ -92,7 +92,7 @@ apt_only() {
     done
     [ ! -e "$s/hello.asc" ]
     [ ! -d "$s/nix" ]
-    refute grep -q '<h2>Nix</h2>' "$s/index.html"
+    refute grep -q 'with Nix</h2>' "$s/index.html"
     [ ! -e "$s/deb/dists/stable/InRelease" ]
     [ ! -e "$s/rpm/x86_64/repodata/repomd.xml.asc" ]
     [ "$(cat "$s/deb/hello.list")" = "deb [trusted=yes] file://$TMP/site/deb stable main" ]
@@ -187,6 +187,11 @@ apt_only() {
     assert_status 0
     [ ! -e "$TMP/site/deb" ]
     refute grep -q 'apt install' "$TMP/site/index.html"
+    grep -qF '<h2>Install hello on Fedora and RHEL (DNF)</h2>' "$TMP/site/index.html"
+    grep -qF 'RPM packages hello and hello-doc, version 1.2.3, for aarch64 and x86_64.' "$TMP/site/index.html"
+    need jq
+    ld_json "$TMP/site/index.html" > "$TMP/ld.json"
+    jq -e '.description == "Install hello and hello-doc 1.2.3 on Fedora and RHEL with DNF from package repositories."' "$TMP/ld.json"
 }
 
 @test "a deb-only site has no rpm/" {
@@ -229,6 +234,11 @@ apt_only() {
     assert_status 0
     grep -q 'href="hello_1.2.3-1_amd64.deb"' "$TMP/site/deb/pool/main/h/hello/index.html"
     grep -q 'href="dists/"' "$TMP/site/deb/index.html"
+    # Listings stay out of search results; their links are still followed.
+    grep -qF '<meta name="robots" content="noindex, follow">' "$TMP/site/deb/index.html"
+    grep -qF '<meta name="description" content="Index of /deb/pool/main/h/hello/ in hello package repositories.">' \
+        "$TMP/site/deb/pool/main/h/hello/index.html"
+    refute grep -q 'rel="canonical"\|ld+json\|og:' "$TMP/site/deb/index.html"
     rm -rf "$TMP/site"
     build --directory-listings false
     assert_status 0
@@ -239,9 +249,10 @@ apt_only() {
 @test "landing page and directory listings use local theme assets only" {
     need_deb
     pkgs deb
-    build
+    build --base-url https://example.test/hello
     for page in "$TMP/site/index.html" "$TMP/site/deb/index.html"; do
-        refute grep -Eq '<(link|script)[^>]*(src|href)=' "$page"
+        # The canonical link is the one <link> with an href, and it loads nothing.
+        [ "$(grep -E '<(link|script)[^>]*(src|href)=' "$page" | grep -vc '<link rel="canonical"')" -eq 0 ]
         grep -q 'data-theme' "$page"
         grep -q 'prefers-color-scheme' "$page"
     done
@@ -268,6 +279,9 @@ apt_only() {
     grep -q 'Prebuilt binaries for x86_64-linux, pinned by SHA-256. The flake itself is not signed.' "$TMP/site/index.html"
     grep -q 'href="nix/"' "$TMP/site/index.html"
     grep -q "sha256 = \"$(sha "$TMP/hello.tar.gz")\"" "$TMP/site/nix/flake.nix"
+    grep -qF '<h2>Install hello with Nix</h2>' "$TMP/site/index.html"
+    grep -qF 'from package repositories, or with a Nix flake."' "$TMP/site/index.html"
+    grep -qF ', Nix flake, Linux">' "$TMP/site/index.html"
 }
 
 @test "Nix inputs are opt-in and must be supplied together" {
@@ -409,8 +423,222 @@ apt_only() {
     grep -q 'Hi &lt;script&gt;' "$i"
     grep -q 'a &quot;b&quot; &amp; &lt;c&gt;' "$i"
     grep -q 'href="https://example.com/?a=1&amp;b=2"' "$i"
-    grep -q 'sudo apt install hello hello-doc libhello1' "$i"
+    # libhello1 is amd64 only, and arm64 is published too: one command can't name it.
+    grep -qF 'sudo apt install hello hello-doc</pre>' "$i"
+    grep -qF '<p class="note">On amd64 also: <code>sudo apt install libhello1</code></p>' "$i"
     grep -q 'These repositories are unsigned' "$i"
+}
+
+# ld_json PAGE: the page's JSON-LD block, parsed and printed by jq (fails on invalid JSON).
+ld_json() {
+    sed -n '/<script type="application\/ld+json">/,/<\/script>/p' "$1" | sed '1d; $d' | jq -e .
+}
+
+@test "landing page head: description, keywords, canonical URL, Open Graph and JSON-LD" {
+    need_both
+    need jq
+    pkgs deb rpm
+    build --base-url https://example.test/hello/ --homepage https://example.test/home
+    assert_status 0
+    i="$TMP/site/index.html"
+    # The description names every package of the release, the command those on every architecture.
+    d='Install hello, hello-doc and libhello1 1.2.3 on Debian and Ubuntu with APT, and hello and hello-doc 1.2.3 on Fedora and RHEL with DNF, from package repositories.'
+    grep -qF "<meta name=\"description\" content=\"$d\">" "$i"
+    grep -qF '<meta name="keywords" content="hello, hello-doc, libhello1, apt repository, deb, Debian, Ubuntu, dnf repository, rpm, dnf, yum, Fedora, RHEL, Linux">' "$i"
+    grep -qF '<link rel="canonical" href="https://example.test/hello/">' "$i"
+    grep -qF '<meta property="og:type" content="website">' "$i"
+    grep -qF '<meta property="og:title" content="hello package repositories">' "$i"
+    grep -qF "<meta property=\"og:description\" content=\"$d\">" "$i"
+    grep -qF '<meta property="og:url" content="https://example.test/hello/">' "$i"
+    grep -qF '<meta name="twitter:card" content="summary">' "$i"
+    refute grep -q 'name="robots"' "$i"
+    ld_json "$i" > "$TMP/ld.json"
+    jq -e --arg d "$d" '.["@context"] == "https://schema.org" and .["@type"] == "SoftwareApplication"
+        and .name == "hello" and .description == $d and .softwareVersion == "1.2.3"
+        and .operatingSystem == "Linux" and .url == "https://example.test/home"
+        and .installUrl == "https://example.test/hello/"' "$TMP/ld.json"
+    # The install cards say what they install, in plain text.
+    grep -qF '<h2>Install hello on Debian and Ubuntu (APT)</h2>' "$i"
+    grep -qF '<h2>Install hello on Fedora and RHEL (DNF)</h2>' "$i"
+    grep -qF 'Debian packages hello and hello-doc, version 1.2.3, for amd64 and arm64.' "$i"
+    grep -qF 'RPM packages hello and hello-doc, version 1.2.3, for aarch64 and x86_64.' "$i"
+    # The description input replaces the generated text; the same release builds the same page.
+    cp "$i" "$TMP/first.html"
+    rm -rf "$TMP/site"
+    build --base-url https://example.test/hello/ --homepage https://example.test/home
+    cmp "$i" "$TMP/first.html"
+    rm -rf "$TMP/site"
+    build --base-url https://example.test/hello --description 'Hello, packaged'
+    grep -qF '<meta name="description" content="Hello, packaged">' "$i"
+    ld_json "$i" | jq -e '.description == "Hello, packaged" and .url == "https://example.test/hello/" and (has("installUrl") | not)'
+    # A homepage that is this page: no installUrl, which would only repeat url.
+    for h in https://example.test/hello https://example.test/hello/; do
+        rm -rf "$TMP/site"
+        build --base-url https://example.test/hello --homepage "$h"
+        assert_status 0
+        ld_json "$i" | jq -e --arg h "$h" '.url == $h and (has("installUrl") | not)'
+    done
+}
+
+@test "each install command and card names only its own format's packages" {
+    need_both
+    pkgs deb rpm
+    "$FIXTURES" deb "$TMP/pkgs" libhello1 1.2.3-1 arm64
+    build
+    assert_status 0
+    i="$TMP/site/index.html"
+    # libhello1 is only a .deb (for amd64 and arm64): dnf is never asked for it.
+    grep -qF 'sudo apt install hello hello-doc libhello1</pre>' "$i"
+    grep -qF 'sudo dnf install hello hello-doc</pre>' "$i"
+    refute grep -q 'dnf install.*libhello1' "$i"
+    grep -qF 'Debian packages hello, hello-doc and libhello1, version 1.2.3, for amd64 and arm64.' "$i"
+    grep -qF 'RPM packages hello and hello-doc, version 1.2.3, for aarch64 and x86_64.' "$i"
+    # The same packages in both formats: one list in the description.
+    rm -rf "$TMP/site" "$TMP"/pkgs/libhello1_*
+    build
+    assert_status 0
+    grep -qF 'sudo apt install hello hello-doc</pre>' "$i"
+    grep -qF '<meta name="description" content="Install hello and hello-doc 1.2.3 on Debian and Ubuntu with APT and on Fedora and RHEL with DNF from package repositories.">' "$i"
+    # Only an earlier release as .rpm: dnf installs its names, and no version is claimed for them.
+    rm -rf "$TMP/site" "$TMP/pkgs"
+    pkgs deb
+    cp "$P"/rpm/hello-1.2.2-*.x86_64.rpm "$TMP/pkgs/"
+    build
+    assert_status 0
+    grep -qF 'sudo dnf install hello</pre>' "$i"
+    grep -qF 'RPM packages hello, for x86_64.' "$i"
+    grep -qF 'Install hello, hello-doc and libhello1 1.2.3 on Debian and Ubuntu with APT, and hello on Fedora and RHEL with DNF, from package repositories.' "$i"
+}
+
+@test "one dnf command names only the packages that every published architecture has" {
+    need_rpm
+    mkdir -p "$TMP/pkgs"
+    cp "$P"/rpm/hello-1.2.3-*.rpm "$P"/rpm/hello-doc-1.2.3-*.noarch.rpm "$TMP/pkgs/"
+    "$FIXTURES" rpm "$TMP/pkgs" hello-extra 1.2.3 x86_64
+    build
+    assert_status 0
+    i="$TMP/site/index.html"
+    # hello-extra is x86_64 only, and the command is the aarch64 users' too; noarch is everywhere.
+    grep -qF 'sudo dnf install hello hello-doc</pre>' "$i"
+    grep -qF 'RPM packages hello and hello-doc, version 1.2.3, for aarch64 and x86_64.' "$i"
+    grep -qF '<p class="note">On x86_64 also: <code>sudo dnf install hello-extra</code></p>' "$i"
+}
+
+@test "an older package of an architecture does not stand in for the release there" {
+    need_rpm
+    mkdir -p "$TMP/pkgs"
+    cp "$P"/rpm/hello-1.2.3-*.x86_64.rpm "$P"/rpm/hello-doc-1.2.3-*.noarch.rpm "$TMP/pkgs/"
+    "$FIXTURES" rpm "$TMP/pkgs" hello 1.2.2 aarch64
+    build
+    assert_status 0
+    i="$TMP/site/index.html"
+    # hello 1.2.3 is x86_64 only: aarch64 has just 1.2.2, which is not the release.
+    grep -qF 'sudo dnf install hello-doc</pre>' "$i"
+    grep -qF 'RPM packages hello-doc, version 1.2.3, for aarch64 and x86_64.' "$i"
+    grep -qF '<p class="note">On x86_64 also: <code>sudo dnf install hello</code></p>' "$i"
+    refute grep -q 'On aarch64' "$i"
+}
+
+@test "per-architecture names: no shared command when none is on every architecture" {
+    need_rpm
+    mkdir -p "$TMP/pkgs"
+    "$FIXTURES" rpm "$TMP/pkgs" hello-a 1.2.3 aarch64
+    "$FIXTURES" rpm "$TMP/pkgs" hello-x 1.2.3 x86_64
+    build
+    assert_status 0
+    i="$TMP/site/index.html"
+    # The card sets the repository up; each architecture gets its own install command.
+    refute grep -q 'sudo dnf install hello-a hello-x' "$i"
+    grep -qF 'rpm/hello.repo</pre>' "$i"
+    grep -qF '<p class="note">RPM packages, version 1.2.3, for aarch64 and x86_64, by architecture:</p>' "$i"
+    grep -qF '<p class="note">On aarch64: <code>sudo dnf install hello-a</code></p>' "$i"
+    grep -qF '<p class="note">On x86_64: <code>sudo dnf install hello-x</code></p>' "$i"
+    grep -qF 'Install hello-a and hello-x 1.2.3 on Fedora and RHEL with DNF from package repositories.' "$i"
+}
+
+@test "per-architecture names: architectures with the same extra names share one line" {
+    need_deb
+    mkdir -p "$TMP/pkgs"
+    for a in amd64 arm64 armhf; do "$FIXTURES" deb "$TMP/pkgs" hello 1.2.3-1 "$a"; done
+    for a in amd64 arm64; do "$FIXTURES" deb "$TMP/pkgs" hello-extra 1.2.3-1 "$a"; done
+    build
+    assert_status 0
+    i="$TMP/site/index.html"
+    grep -qF 'sudo apt install hello</pre>' "$i"
+    grep -qF 'Debian packages hello, version 1.2.3, for amd64, arm64 and armhf.' "$i"
+    grep -qF '<p class="note">On amd64 and arm64 also: <code>sudo apt install hello-extra</code></p>' "$i"
+    [ "$(grep -c 'also:' "$i")" -eq 1 ]
+}
+
+@test "only earlier .rpm releases: the dnf command names what every architecture has" {
+    need_both
+    pkgs deb
+    cp "$P"/rpm/hello-1.2.2-*.x86_64.rpm "$TMP/pkgs/"
+    "$FIXTURES" rpm "$TMP/pkgs" hello 1.2.2 aarch64
+    "$FIXTURES" rpm "$TMP/pkgs" hello-extra 1.2.2 x86_64
+    build
+    assert_status 0
+    i="$TMP/site/index.html"
+    grep -qF 'sudo dnf install hello</pre>' "$i"
+    grep -qF 'RPM packages hello, for aarch64 and x86_64.' "$i"
+    grep -qF '<p class="note">On x86_64 also: <code>sudo dnf install hello-extra</code></p>' "$i"
+}
+
+@test "a keyring package of the release's version never stands in for the APT packages" {
+    need_deb
+    need gpg
+    mkdir -p "$TMP/pkgs"
+    cp "$P"/deb/hello_1.2.2-*_amd64.deb "$TMP/pkgs/"
+    GITHUB_OUTPUT='' "$LIB/build-keyring.sh" --pin "$K/a/pin.asc" --name hello --out "$TMP/kr" 2> /dev/null
+    kv="$(cd "$TMP/kr" && echo hello-keyring_*_all.deb)"
+    kv="${kv#hello-keyring_}"
+    kv="${kv%_all.deb}"
+    run "$LIB/site-build.sh" --packages "$TMP/pkgs" --out "$TMP/site" --base-url "file://$TMP/site" \
+        --version "$kv" --name hello --public-key "$K/a/pin.asc" --keyring "$TMP/kr"
+    assert_status 0
+    i="$TMP/site/index.html"
+    # The keyring is installed by its own step, once; the command names the application packages.
+    grep -qF 'sudo apt install hello-keyring hello</pre>' "$i"
+    grep -qF 'Debian packages hello, for amd64.' "$i"
+}
+
+@test "a file:// base-url gets no canonical URL, no og:url and no URL in the JSON-LD" {
+    need_deb
+    need jq
+    pkgs deb
+    build --homepage 'file:///srv/hello'
+    assert_status 0
+    i="$TMP/site/index.html"
+    refute grep -q 'rel="canonical"' "$i"
+    refute grep -q 'og:url' "$i"
+    ld_json "$i" > "$TMP/ld.json"
+    jq -e '(has("url") or has("installUrl")) | not' "$TMP/ld.json"
+    grep -qF '<meta name="description" content="Install hello, hello-doc and libhello1 1.2.3 on Debian and Ubuntu with APT from package repositories.">' "$i"
+    grep -qF '<meta name="keywords" content="hello, hello-doc, libhello1, apt repository, deb, Debian, Ubuntu, Linux">' "$i"
+}
+
+@test "landing page metadata escapes hostile caller strings for HTML and for JSON in <script>" {
+    need_deb
+    need jq
+    pkgs deb
+    t='T "q" </script><b>&amp; '"'"'s'
+    d="$(printf 'd </script><script>alert(1)</script> & "x" <y>\t<!-- z')"
+    build --base-url https://example.test/hello --title "$t" --description "$d" \
+        --homepage 'https://example.test/?a=1&b=2'
+    assert_status 0
+    i="$TMP/site/index.html"
+    # Only the page's own two scripts end: the theme script and the JSON-LD.
+    [ "$(grep -c '</script>' "$i")" -eq 2 ]
+    refute grep -q '<script>alert' "$i"
+    refute grep -q '<!--' "$i"
+    grep -qF '<meta property="og:title" content="T &quot;q&quot; &lt;/script&gt;&lt;b&gt;&amp;amp; &#39;s">' "$i"
+    grep -qF '<meta name="description" content="d &lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;x&quot; &lt;y&gt; &lt;!-- z">' "$i"
+    ld_json "$i" > "$TMP/ld.json"
+    # The JSON-LD has the same description as the meta tags (control characters as spaces).
+    jq -e --arg d "$d" '.description == ($d | gsub("\t"; " ")) and .url == "https://example.test/?a=1&b=2"' "$TMP/ld.json"
+    sed -n '/application\/ld+json/,/<\/script>/p' "$i" | sed '1d; $d' > "$TMP/ld.raw"
+    refute grep -Eq "[<>&']" "$TMP/ld.raw"
+    grep -qF '\u003c/script\u003e' "$TMP/ld.raw"
 }
 
 @test "packslip commands are absent by default" {
@@ -532,6 +760,8 @@ apt_only() {
     [ -s "$s/rpm/RPM-GPG-KEY-hello" ]
     grep -q 'signed-by=/etc/apt/keyrings/hello.asc' "$s/deb/hello.list"
     grep -q "$(cat "$K/a/fpr")" "$s/index.html"
+    grep -qF 'with DNF, from signed package repositories.' "$s/index.html"
+    grep -qF ', signed, Linux">' "$s/index.html"
     "$LIB/linux-signing.sh" --pin "$K/a/pin.asc" check-rpm "$s"/rpm/*/*.rpm
 }
 
@@ -929,7 +1159,7 @@ presign() {
     i="$s/index.html"
     grep -q "sudo curl -fsSLo /usr/share/keyrings/hello-keyring.asc file://$TMP/site/hello.asc" "$i"
     grep -q "sudo curl -fsSLo /etc/apt/sources.list.d/hello.list file://$TMP/site/deb/hello.list" "$i"
-    grep -q 'sudo apt install hello-keyring hello hello-doc libhello1' "$i"
+    grep -qF 'sudo apt install hello-keyring hello hello-doc</pre>' "$i"
     grep -q "curl -fsSL file://$TMP/site/hello.asc | gpg --show-keys" "$i"
     refute grep -q 'install -d' "$i"
     refute grep -q '/etc/apt/keyrings' "$i"

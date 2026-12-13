@@ -57,7 +57,11 @@ The numbered points below describe the result.
    `https://<owner, lowercased>.github.io/<repo>`, or `https://<owner>.github.io` for a
    `<owner>.github.io` repository. `homepage` is the repository URL. `packslip-project` and
    `packslip-pin` default to empty; a non-empty project adds the CLI-only packslip and mise card,
-   and a pin is allowed only with a project.
+   and a pin is allowed only with a project. `pages-path` (default empty, the Pages root) serves
+   the repositories under a sub-path, such as `packages`, when another site owns the root
+   ([`assemble-site`](#assemble-site)). It is segments of `[A-Za-z0-9][A-Za-z0-9._-]*` joined by
+   `/`, and is appended to the default `base-url`. An explicit `base-url` must then end in
+   `/<pages-path>` (one trailing `/` allowed, no `//`).
 2. Every file under `packages` and under `history`, recursively, must be a `.deb` or a binary
    `.rpm`. Symbolic links and
    other files that aren't regular files are errors too. Name, version and architecture come from
@@ -87,13 +91,22 @@ The numbered points below describe the result.
 8. It writes `<name>.asc` (the pin itself, revocations included), `deb/<name>.list`,
    `rpm/<name>.repo`, and, for a signed site with `.rpm` files, `rpm/RPM-GPG-KEY-<name>` (the pin
    without revoked or expired subkeys, which dnf imports through the `.repo`'s `gpgkey=`, because
-   rpm 4.16 can't import a pin that holds a revoked subkey), the landing page (install commands
-   for every package of `version`, and every caller string HTML-escaped), `.nojekyll`, directory
-   listings and, by default, a footer linking to pkg-pages and its version (`footer: false` opts
-   out; `footer-version` overrides the version, which defaults to the action's `version.txt`).
-   Then it merges `extra-site`, which may not overwrite a file of the site or contain symbolic
-   links. `packslip-project` adds commands for the caller-published release bundle;
-   `packslip-pin` adds its optional signer pin.
+   rpm 4.16 can't import a pin that holds a revoked subkey), the landing page (`apt install`
+   names the `.deb` packages of `version` and `dnf install` the `.rpm` ones that every published
+   architecture has, or a format's earlier packages when it has none of `version`; a package
+   that only some architectures have gets an "On <arch> also" line with its own command; the
+   keyring package has its own step; every caller string HTML-escaped), `.nojekyll`, directory
+   listings (`noindex, follow`) and, by default, a footer linking to pkg-pages and its version
+   (`footer: false` opts out; `footer-version` overrides the version, which defaults to the
+   action's `version.txt`). The landing page's head has a meta description (`description`, or a
+   sentence naming the packages, `version` and the systems), keywords, Open Graph tags and JSON-LD
+   (schema.org `SoftwareApplication`: `name`, `softwareVersion`, `operatingSystem`, `url`: an
+   `https://` `homepage`, else the page, and then `installUrl`: the page, unless that is the
+   `homepage`). The canonical URL,
+   `og:url` and the page's own URL appear only for an `https://` `base-url`, and nothing depends
+   on the date or the run. Then it merges `extra-site`, which may not overwrite a file of the site
+   or contain symbolic links. `packslip-project` adds commands for the caller-published release
+   bundle; `packslip-pin` adds its optional signer pin.
 9. Self-check: the required files exist, each required Debian architecture's `Packages` lists
    `version`, and, when signed, `InRelease`, `Release.gpg`, every `repomd.xml.asc`, every `.rpm`
    and `pkg-pages.tsv.asc` verify against the pin, and every `.rpm` and `repomd.xml.asc` also
@@ -238,6 +251,59 @@ outputs `artifact-id`. It fails on the first problem it finds; nothing is upload
 In a real workflow `seal-site` runs in a job with the key and the others in jobs without one; the
 site passes between them as an artifact.
 
+## assemble-site
+
+`uses: ziptie-soft/pkg-pages/assemble-site@<sha>` (`lib/site-assemble.sh`; runs on the runner and
+needs GNU tar and GNU find, as `ubuntu-24.04` has).
+
+It makes one Pages site from a project's main site and the repositories: the main site at the
+root, `site` under `<pages-path>/`. Build `site` with the same `pages-path`, so that its URLs point
+there. It needs no secret.
+
+`main-site` is the directory `actions/download-artifact` put the main site's Pages artifact in. It
+must hold exactly one entry, the regular file `artifact.tar`: an uncompressed tar (ustar or GNU
+format, as `upload-pages-artifact` makes it) of at most 1 GiB. `out`, `site` and `main-site` may
+not be the same directory or contain one another, and `out` must not exist.
+
+1. `out` is created, and `artifact.tar` is extracted into it with GNU tar (`-k`,
+   `--no-same-owner`, `--no-same-permissions`, never `-P`), from standard input so that it can't
+   decompress, and with `TAR_OPTIONS` unset. Any tar error is a refusal: a member with `..`, a
+   member through a symbolic link, a duplicate member. A leading `/` is stripped, so such a member
+   lands inside `out`.
+2. The extracted tree is checked, not the archive's names. It may hold only directories and
+   regular files with one link: no symbolic or hard links, devices, FIFOs or sockets. Each must be
+   readable by its owner (a directory also searchable; a read-only one is fine). It may hold at
+   most 100,000 entries and 1 GiB, counted by apparent size, so a sparse file counts in full.
+3. The main site may have nothing at `<pages-path>` or under it. Creating `<pages-path>`'s
+   directories must succeed: a file where one goes fails, and so does a read-only directory on the
+   way, for a runner user that isn't root.
+4. The main site's `index.html` must be a non-empty file.
+5. `site` must pass the same type, mode and count checks. It is copied to `<out>/<pages-path>/`,
+   dotfiles included, and its `index.html` must be non-empty. The whole of `out` must still be
+   within 1 GiB.
+
+If the assembly fails after it created `out`, `out` is removed; an `out` that existed before is
+never touched. Nothing is uploaded after a failure. With `upload: 'true'` (the default), it then
+runs `actions/upload-pages-artifact` on the `out` it assembled, with `include-hidden-files:
+'true'`, so `.nojekyll` and `.well-known/` are kept, and outputs `artifact-id`. An empty `out` or
+`upload` means the default, for the assembly and the upload alike. An artifact name can't be
+reused within a run: add `${{ github.run_attempt }}` to `artifact-name` if a re-run may upload
+again.
+
+```yaml
+- uses: actions/download-artifact@<sha> # vX
+  with:
+    artifact-ids: ${{ needs.docs.outputs.artifact-id }}
+    path: main-site
+- uses: ziptie-soft/pkg-pages/assemble-site@<sha> # vX.Y.Z
+  id: assemble
+  with:
+    site: site
+    main-site: main-site
+    pages-path: packages
+    artifact-name: pages-${{ github.run_attempt }}
+```
+
 ## sign-rpm
 
 `uses: ziptie-soft/pkg-pages/sign-rpm@<sha>` (`lib/linux-signing.sh sign-rpm`; Fedora image).
@@ -319,7 +385,8 @@ whoever can publish or edit a release can add packages to the signed site
 **`from: site`** (the default) takes the files from the live site, and needs `curl`, `gpgv`, `gpg`
 and `sha256sum` on the runner (and `gh`, unless `tags` is set).
 
-1. `url` defaults to `build-repo`'s `base-url` default; `name` to the repository name; and
+1. `url` defaults to `build-repo`'s `base-url` default, `pages-path` included (an explicit `url`
+   is used as given); `name` to the repository name; and
    `public-key` to `build-repo`'s, `packaging/signing/repo.asc`: pass the same pin you build with,
    or set `from: releases`.
 2. It downloads `<url>/pkg-pages.tsv` and its `.asc`. With a pin that exists, the manifest must
@@ -383,9 +450,10 @@ exists in `sign` and `seal` only, and the job that parses the packages (`build`)
    `-keyring`, `-nix` and `-public-key`.
 2. **history**: `fetch-history` with `from: history-from`, `keep-releases`, `history-patterns` and
    `exclude-tag: tag`. `history-from: site` (the default) takes earlier releases from the live site
-   (`history-url`, else `base-url`, else this repository's Pages URL) and checks them against its
-   signed `pkg-pages.tsv`; `releases` takes the assets of the GitHub releases. It uploads
-   `<artifact-prefix>-history` (the files and their map), unless nothing was fetched.
+   (`history-url`, else `base-url`, else this repository's Pages URL with `/<pages-path>`) and
+   checks them against its signed `pkg-pages.tsv`; `releases` takes the assets of the GitHub
+   releases. It uploads `<artifact-prefix>-history` (the files and their map), unless nothing was
+   fetched.
 3. **sign** (in `signing-environment`): signs this release's `.rpm` files, and every earlier
    release's `.rpm` that the current subkey didn't sign, when its bytes are proven by the manifest
    or verify against the pin. An unproven one fails unless `resign-history` is true. It uploads
@@ -407,12 +475,14 @@ exists in `sign` and `seal` only, and the job that parses the packages (`build`)
    `pkg-pages.tsv`, and uploads `<artifact-prefix>-signatures`. It always runs: with no pin and no
    key it signs nothing, and a pin without a key (or a key without a pin) fails.
 7. **check**: puts the signatures on the site and runs `check-site` against the pin. It uploads
-   `<artifact-prefix>-site`.
+   `<artifact-prefix>-site`. With `pages-path` and `main-site-artifact-id` it also runs
+   `assemble-site` ([below](#a-main-site-at-the-root-pages-path)).
 8. **deploy** (in `pages-environment`), when `deploy` is true: skips a re-run of an older release
    (`skip-if-newer`, comparing `tag` with the newest published release, `sort -V`). Keep every
    release tag in one scheme: `sort -V` puts `v1.0` above `2.0`, so a tag of another scheme can
    stop every later deploy. Merges
-   `extra-artifact-ids` into the site root, refusing to overwrite a site file, and deploys.
+   `extra-artifact-ids` into the site root, refusing to overwrite a site file, and deploys. With
+   `pages-path` it deploys the assembled site instead.
 
 Artifacts move between the jobs by ID, so an artifact of the caller's with the same name can't
 replace them. An empty `signing-environment` runs `sign` and `seal` without an environment.
@@ -482,11 +552,51 @@ packages:
 - Attach the `.rpm` files from `signed-rpm-artifact-id` to your GitHub release, not the build's
   unsigned copies, so the release page and the DNF repository serve the same bytes.
 - Outputs: `signed`, `fingerprint`, `signed-rpm-artifact-id`, `deb-artifact-id`,
-  `keyring-artifact-id` (empty when unsigned or `keyring-package` is false), `site-artifact-id`
-  and `page-url`.
+  `keyring-artifact-id` (empty when unsigned or `keyring-package` is false), `site-artifact-id`,
+  `pages-artifact-id` (empty without `pages-path` and `main-site-artifact-id`) and `page-url`.
 - `deploy: false` only builds and uploads the site (`site-artifact-id`), for a caller that
   deploys later, after its own post-publish checks say.
 - Calling it twice in one run needs a different `artifact-prefix` for each call.
+
+### A main site at the root: `pages-path`
+
+`pages-path` (default empty) puts the repositories under `<pages-path>/` of the Pages site, such
+as `packages` or `downloads/linux`, and `main-site-artifact-id` puts the project's main site at the
+root. That ID is of an `actions/upload-pages-artifact` artifact of the calling run. The recipe is
+in [recipes.md](recipes.md#a-project-site-that-owns-the-root).
+
+- **URLs.** `build` and `history` get `pages-path`: the default `base-url` and history URL end in
+  `/<pages-path>`, and an explicit `base-url` must end in `/<pages-path>`. An explicit
+  `history-url` is used as given.
+- **Assembly.** `check` downloads the main site by ID and runs `assemble-site` on it and on the
+  checked site ([assemble-site](#assemble-site)). `deploy` deploys the result, with
+  `skip-if-newer`, its concurrency group, `pages-environment` and permissions unchanged.
+- **Ownership.** The repositories own `<pages-path>/`, the main site everything else. A main site
+  with anything at or under `<pages-path>`, or a file where one of its directories goes, fails the
+  run.
+- **Dotfiles.** The repositories keep `.nojekyll`. The main site keeps its dotfiles
+  (`.well-known/`) only if its artifact was uploaded with `include-hidden-files: true`.
+- **Artifacts.** `check` uploads `<artifact-prefix>-site-<attempt>` (`site-artifact-id`) and
+  `<artifact-prefix>-site-assembled-<attempt>` (`pages-artifact-id`), with `retention-days`.
+- **Re-runs.** "Re-run failed jobs" reuses an earlier attempt's artifacts by ID while they are
+  kept. "Re-run all jobs" is safe with `pages-path`: the plain artifacts keep their fixed names
+  and are replaced (`overwrite: true`), and every Pages artifact, which `upload-pages-artifact`
+  can't replace, has the attempt in its name. Name the main site's artifact with the attempt too,
+  and keep it at least `retention-days`. Without `pages-path`, the Pages artifact
+  `<artifact-prefix>-site` keeps its fixed name, as before.
+
+| `pages-path` | `deploy` | `main-site-artifact-id` | Result |
+|---|---|---|---|
+| empty | any | empty | as before; `pages-artifact-id` is empty |
+| empty | any | set | prepare fails |
+| set | `true` | empty | prepare fails: the deploy would replace the main site |
+| set | any | any, with `extra-artifact-ids` | prepare fails: put those files in the main site |
+| set | `true` | set | check assembles, deploy deploys the assembled site |
+| set | `false` | set | check assembles; deploy `pages-artifact-id` yourself |
+| set | `false` | empty | nothing is assembled; `site-artifact-id` has the sub-path URLs, for a caller that nests it |
+
+Every deploy replaces the whole Pages site. With `pages-path`, no other workflow may deploy Pages:
+a docs-only deploy deletes the repositories.
 
 ## Versioning
 
